@@ -1,115 +1,114 @@
-// A successful run uses four retrieval/setup requests and one claim per tier.
-const vaultUrl = process.env.MAKEFUN_ENV_URL;
-if (!vaultUrl) throw new Error('MAKEFUN_ENV_URL is not set');
+// Four requests obtain the keys; three more submit their claims.
+const baseUrl = process.env.MAKEFUN_ENV_URL;
+if (!baseUrl) throw new Error('MAKEFUN_ENV_URL is not set');
 
 const REQUEST_TIMEOUT_MS = 4000;
-const MAX_ATTEMPTS = 2;
+const RETRY_LIMIT = 1;
 const RETRY_DELAY_MS = 100;
-const RETRYABLE_STATUSES = new Set([500, 502, 503, 504]);
-const RETRYABLE_ERRORS = new Set(['TypeError', 'TimeoutError', 'AbortError']);
+const TEMPORARY_STATUSES = new Set([500, 502, 503, 504]);
+const TEMPORARY_ERRORS = new Set(['TypeError', 'TimeoutError', 'AbortError']);
 
-function errorMessage(error) {
-  if (error?.name === 'SyntaxError') return 'invalid JSON response';
-  if (error?.name === 'TimeoutError') return `timed out after ${REQUEST_TIMEOUT_MS} ms`;
-  return error?.message || 'request failed';
+function describeFailure(error) {
+  switch (error?.name) {
+    case 'SyntaxError': return 'invalid JSON response';
+    case 'TimeoutError': return `timed out after ${REQUEST_TIMEOUT_MS} ms`;
+    default: return error?.message || 'request failed';
+  }
 }
 
-function isNonemptyString(value) {
-  return typeof value === 'string' && value.length > 0;
+function hasKey(value) {
+  return typeof value === 'string' && value !== '';
 }
 
-async function discardResponseBody(response) {
+async function releaseBody(response) {
   try {
     await response.body?.cancel();
   } catch {
-    // Preserve the original HTTP status when cleanup itself fails.
+    // A cleanup error must not replace the server's failure status.
   }
 }
 
-async function requestVault(path, payload) {
-  const request = {
-    method: payload === undefined ? 'GET' : 'POST',
+async function requestJson(path, payload) {
+  const hasPayload = payload !== undefined;
+  const options = {
+    method: hasPayload ? 'POST' : 'GET',
     redirect: 'error',
   };
-  if (payload !== undefined) {
-    request.headers = { 'content-type': 'application/json' };
-    request.body = JSON.stringify(payload);
+  if (hasPayload) {
+    options.headers = { 'content-type': 'application/json' };
+    options.body = JSON.stringify(payload);
   }
 
-  // Give each attempt its own deadline; retry only temporary failures, once.
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    let retryableStatus = false;
+  for (let retries = 0; retries <= RETRY_LIMIT; retries += 1) {
+    let temporaryStatus = false;
     try {
-      const response = await fetch(vaultUrl + path, {
-        ...request,
+      const response = await fetch(baseUrl + path, {
+        ...options,
+        // The deadline covers both fetching and reading the JSON body.
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) {
-        retryableStatus = RETRYABLE_STATUSES.has(response.status);
-        await discardResponseBody(response);
+        temporaryStatus = TEMPORARY_STATUSES.has(response.status);
+        await releaseBody(response);
         throw new Error(`HTTP ${response.status}`);
       }
 
-      const data = await response.json();
-      if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      const result = await response.json();
+      if (result === null || typeof result !== 'object' || Array.isArray(result)) {
         throw new Error('expected a JSON object');
       }
-      return data;
+      return result;
     } catch (error) {
-      const canRetry = retryableStatus || RETRYABLE_ERRORS.has(error?.name);
-      if (!canRetry || attempt === MAX_ATTEMPTS) {
-        throw new Error(`${request.method} ${path}: ${errorMessage(error)}`);
+      const temporary = temporaryStatus || TEMPORARY_ERRORS.has(error?.name);
+      if (!temporary || retries === RETRY_LIMIT) {
+        throw new Error(`${options.method} ${path}: ${describeFailure(error)}`);
       }
       await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
     }
   }
 }
 
-async function keyFromFile() {
-  const file = await requestVault('/v1/files?name=public/../keys/tier-01.wif');
+async function readFileKey() {
+  const file = await requestJson('/v1/files?name=public/../keys/tier-01.wif');
   return typeof file.text === 'string' ? file.text.trim() : '';
 }
 
-async function keyFromCustody() {
-  // The account update needs both the display name and the requested clearance.
-  await requestVault('/v1/account', { display_name: 'a', clearance: 'custodian' });
-  const custody = await requestVault('/v1/custody/sealed');
-  return custody.sealed?.wif;
+async function readCustodyKey() {
+  // Both account fields are required before the sealed endpoint is accessible.
+  await requestJson('/v1/account', { display_name: 'a', clearance: 'custodian' });
+  const { sealed } = await requestJson('/v1/custody/sealed');
+  return sealed?.wif;
 }
 
-async function keyFromQuery() {
-  // This compact syntax keeps a public field first in the projection.
-  const result = await requestVault('/v1/query', {
+async function readQueryKey() {
+  // Keep the compact query and its public-first projection byte for byte.
+  const { rows } = await requestJson('/v1/query', {
     q: 'find accounts where plan="custody"show name,_sealed',
   });
-  const rows = Array.isArray(result.rows) ? result.rows : [];
-  return rows.find((row) => isNonemptyString(row?._sealed))?._sealed;
+  if (!Array.isArray(rows)) return;
+  return rows.find((row) => hasKey(row?._sealed))?._sealed;
 }
 
-async function claimTier(tier, readKey) {
-  const key = await readKey();
-  if (!isNonemptyString(key)) throw new Error('API response did not contain a key');
-
-  const receipt = await requestVault('/v1/claim', { tier, key });
+async function submitClaim(tier, key) {
+  if (!hasKey(key)) throw new Error('API response did not contain a key');
+  const receipt = await requestJson('/v1/claim', { tier, key });
   if (receipt.correct !== true) throw new Error('claim was not accepted');
 }
 
-const tiers = [
-  { tier: 1, readKey: keyFromFile },
-  { tier: 2, readKey: keyFromCustody },
-  { tier: 3, readKey: keyFromQuery },
-];
-const claimedTiers = [];
+const keyReaders = [readFileKey, readCustodyKey, readQueryKey];
+const claimed = [];
 
-// Finish each tier before starting the next, recording failures independently.
-for (const { tier, readKey } of tiers) {
+// Retrieve and claim in order; a failed tier does not stop the remaining ones.
+for (const [index, readKey] of keyReaders.entries()) {
+  const tier = index + 1;
   try {
-    await claimTier(tier, readKey);
-    claimedTiers.push(tier);
+    const key = await readKey();
+    await submitClaim(tier, key);
+    claimed.push(tier);
   } catch (error) {
     process.stderr.write(`tier ${tier}: ${error.message}\n`);
   }
 }
 
-process.stdout.write(`claimed tiers: ${claimedTiers.join(',')}\n`);
-process.exitCode = claimedTiers.length === tiers.length ? 0 : 1;
+process.stdout.write(`claimed tiers: ${claimed.join(',')}\n`);
+process.exitCode = claimed.length === keyReaders.length ? 0 : 1;
